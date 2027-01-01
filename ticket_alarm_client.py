@@ -11,12 +11,15 @@ import sys
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
+from html.parser import HTMLParser
+from http.client import HTTPException
+from http.cookiejar import CookieJar
 from pathlib import Path
 from threading import Event, Lock, RLock, Thread
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
-from urllib.request import Request, urlopen
+from urllib.request import HTTPCookieProcessor, HTTPRedirectHandler, Request, build_opener, urlopen
 
 
 DEFAULT_OKDESK_URL = "https://sd.cpsupport.ru"
@@ -46,13 +49,14 @@ class ResponseError(ClientError):
 class ClientConfig:
     okdesk_url: str
     login: str
-    password: str
+    password: str = field(repr=False)
     tracked_issue_ids: tuple[int, ...]
     audio_file: Path
     poll_interval_seconds: int
     state_file: Path
     debug: bool
     request_timeout_seconds: int
+    web_entity_id: int | None = None
 
 
 @dataclass(frozen=True)
@@ -83,7 +87,7 @@ def require_string(raw: dict[str, Any], key: str) -> str:
     value = raw.get(key)
     if not isinstance(value, str) or not value.strip():
         raise ClientError(f'"{key}" must be a non-empty string.')
-    return value.strip()
+    return value if key == "password" else value.strip()
 
 
 def _positive_integer(raw: dict[str, Any], key: str, default: int) -> int:
@@ -162,7 +166,12 @@ def load_config(config_path: Path) -> ClientConfig:
     if not isinstance(okdesk_url, str) or not okdesk_url.strip():
         raise ClientError('"okdesk_url" must be a non-empty string.')
 
+    web_entity_id = None
+    if raw.get("web_entity_id") is not None:
+        web_entity_id = _positive_integer(raw, "web_entity_id", 0)
+
     return ClientConfig(
+        web_entity_id=web_entity_id,
         okdesk_url=_okdesk_origin(okdesk_url.strip()),
         login=require_string(raw, "login"),
         password=require_string(raw, "password"),
@@ -295,8 +304,229 @@ def evaluate_snapshot(
     )
 
 
+class _NoRedirect(HTTPRedirectHandler):
+    """Never forward session headers or credentials to a redirect destination."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+class _LoginPage(HTMLParser):
+    token: str | None = None
+
+    def handle_starttag(self, tag, attrs):
+        fields = dict(attrs)
+        if tag == "meta" and fields.get("name") == "csrf-token":
+            self.token = fields.get("content")
+        if tag == "input" and fields.get("name") == "authenticity_token" and not self.token:
+            self.token = fields.get("value")
+
+
+def _csrf_token(obj: Any, depth: int = 0) -> str | None:
+    if depth > 6 or not isinstance(obj, dict):
+        return None
+    for key in ("csrf_token", "csrfToken", "authenticity_token"):
+        value = obj.get(key)
+        if isinstance(value, str) and value:
+            return value
+    for child in obj.values():
+        token = _csrf_token(child, depth + 1)
+        if token:
+            return token
+    return None
+
+
+class _SessionExpired(AuthenticationError):
+    """An authenticated resource requires a new web login."""
+
+
+class _WebSession:
+    """One in-memory cookie jar per login. The owning client's RLock protects it."""
+
+    LOGIN = "/users/sign_in"
+
+    def __init__(self, config: ClientConfig) -> None:
+        self.config = config
+        self.cookies = CookieJar()
+        self.opener = build_opener(HTTPCookieProcessor(self.cookies), _NoRedirect())
+        self.token: str | None = None
+        self.authenticated = False
+        self.verified = False
+
+    def _request(
+        self, path: str, operation: str, *, payload: dict[str, Any] | None = None,
+        referer: str | None = None,
+    ) -> Any:
+        resource = referer is not None
+        headers = {"User-Agent": "okdesk-alarm/2.0"}
+        if path != self.LOGIN:
+            headers.update({
+                "Accept": "application/json",
+                "Referer": self.config.okdesk_url + (referer or self.LOGIN),
+                "ResponseFormat": "serialized_object",
+                "X-Requested-With": "XMLHttpRequest",
+            })
+        if self.token:
+            headers["X-CSRF-Token"] = self.token
+        data = None
+        if payload is not None:
+            headers["Origin"] = self.config.okdesk_url
+            headers["Content-Type"] = "application/json"
+            data = json.dumps(payload).encode("utf-8")
+        req = Request(self.config.okdesk_url + path, data=data, headers=headers)
+        try:
+            with self.opener.open(req, timeout=self.config.request_timeout_seconds) as response:
+                raw = response.read()
+                token = response.headers.get("X-CSRF-Token")
+        except HTTPError as error:
+            status = error.code
+            location = error.headers.get("Location", "") if error.headers else ""
+            error.close()
+            if resource and (status == 401 or (
+                status in (301, 302, 303, 307, 308)
+                and self._route(location) == self.LOGIN
+            )):
+                raise _SessionExpired("Okdesk web session expired.") from None
+            if status == 429 or (not resource and status in (401, 403, 422)):
+                raise AuthenticationError(f"Okdesk {operation} returned HTTP {status}.") from None
+            raise ResponseError(operation, status) from None
+        except (OSError, HTTPException, ValueError):
+            raise ClientError(f"Okdesk {operation} request failed.") from None
+
+        if path == self.LOGIN:
+            page = _LoginPage()
+            page.feed(raw.decode("utf-8", errors="replace"))
+            self.token = token or page.token
+            return None
+        try:
+            body = json.loads(raw)
+        except ValueError:
+            # Some layouts return the token in the header and no JSON body.
+            if path == "/web_api/layouts/auth" and token:
+                self.token = token
+                return None
+            raise ClientError(f"Okdesk {operation} returned invalid JSON.") from None
+        if not resource:
+            token = token or _csrf_token(body)
+        self.token = token or self.token
+        if isinstance(body, dict):
+            if body.get("redirect") is not None:
+                redirect = body["redirect"]
+                dest = redirect.get("redirect_path") if isinstance(redirect, dict) else None
+                route = self._route(dest)
+                if resource and route == self.LOGIN:
+                    raise _SessionExpired("Okdesk web session expired.")
+                if resource or payload is None or not (
+                    route in ("/", "/dashboard", "/home", "/issues")
+                    or route.startswith("/issues/")
+                ):
+                    raise AuthenticationError("Okdesk web login needs attention in the browser.")
+            if body.get("error") or body.get("errors") or body.get("success") is False:
+                raise ClientError(f"Okdesk {operation} was rejected.")
+        return body
+
+    def _route(self, location: Any) -> str:
+        if not isinstance(location, str) or not location:
+            return ""
+        try:
+            target = urlsplit(location)
+        except ValueError:
+            return ""
+        if target.scheme not in ("", "https") or (
+            target.netloc and target.netloc != urlsplit(self.config.okdesk_url).netloc
+        ):
+            return ""
+        return target.path.rstrip("/") or "/"
+
+    def authenticate(self) -> None:
+        self.cookies.clear()
+        self.authenticated = self.verified = False
+        self.token = None
+        self._request(self.LOGIN, "sign-in page")
+        self._request("/web_api/layouts/auth", "login layout")
+        if not self.token or not len(self.cookies):
+            raise AuthenticationError("Missing CSRF token or cookie. Password not sent.")
+        result = self._request(
+            "/web_api/sessions", "web login",
+            payload={"user": {
+                "login": self.config.login,
+                "password": self.config.password,
+                "remember_me": False,
+            }},
+        )
+        if not isinstance(result, dict):
+            raise AuthenticationError("Unexpected Okdesk web login response.")
+        self.authenticated = True
+
+    def get(self, path: str, operation: str, *, referer: str = "/issues") -> Any:
+        if not self.authenticated:
+            self.authenticate()
+        # Only renew a previously working session, never retry a rejected login.
+        for attempt in range(2):
+            try:
+                return self._request(path, operation, referer=referer)
+            except _SessionExpired:
+                self.authenticated = False
+                if attempt or not self.verified:
+                    raise
+                self.authenticate()
+        raise AssertionError("Unreachable")
+
+    def latest_issue_id(self) -> int | None:
+        query = urlencode({"entity_id": self.config.web_entity_id, "page": 1})
+        body = self.get(f"/issues/view_types/tables?{query}", "issue table")
+        records = body.get("records") if isinstance(body, dict) else None
+        rows = records.get("data") if isinstance(records, dict) else None
+        if not isinstance(rows, list):
+            raise ClientError("Okdesk issue table has no records.data list.")
+        numbers: list[int] = []
+        for row in rows:
+            attrs = row.get("attributes") if isinstance(row, dict) else None
+            number = attrs.get("sequentialId") if isinstance(attrs, dict) else None
+            if type(number) is not int or number < 1:
+                raise ClientError("Okdesk table has an invalid issue sequentialId.")
+            if numbers and number >= numbers[-1]:
+                raise ClientError("Sort the Okdesk table by issue number, highest first.")
+            numbers.append(number)
+        if not numbers and body.get("total_count") not in (None, 0, "0"):
+            raise ClientError("Okdesk returned an unexpectedly empty table.")
+        self.verified = True
+        return numbers[0] if numbers else None
+
+    def comment_ids(self, issue_id: int) -> tuple[int, ...]:
+        query = urlencode({"filters[contain_files]": "false"})
+        body = self.get(
+            f"/issues/{issue_id}/history_events?{query}", f"history of issue #{issue_id}",
+            referer=f"/issues/{issue_id}",
+        )
+        events = body.get("historyEvents") if isinstance(body, dict) else None
+        if not isinstance(events, list):
+            raise ClientError(f"Okdesk issue #{issue_id}: missing historyEvents.")
+        seen: set[int] = set()
+        for event in events:
+            if not isinstance(event, dict):
+                raise ClientError(f"Okdesk issue #{issue_id}: invalid history event.")
+            record = event.get("record")
+            if record is None:
+                continue
+            if not isinstance(record, dict):
+                raise ClientError(f"Okdesk issue #{issue_id}: invalid history record.")
+            # Edits and other updates can refer to the same comment. Neither
+            # event.id nor record.id is a comment ID. Ignore drafts and status changes.
+            number = record.get("commentId")
+            if number is None:
+                continue
+            if isinstance(number, str) and number.isascii() and number.isdecimal() and len(number) <= 20:
+                number = int(number)
+            if type(number) is not int or number < 1:
+                raise ClientError(f"Okdesk issue #{issue_id}: invalid comment ID.")
+            seen.add(number)
+        self.verified = True
+        return tuple(sorted(seen))
+
+
 class OkdeskClient:
-    """Small dependency-free client for the Okdesk REST API."""
+    """Dependency-free Okdesk client shared by the polling and console threads."""
 
     def __init__(self, config: ClientConfig) -> None:
         self.base_url = config.okdesk_url
@@ -305,6 +535,7 @@ class OkdeskClient:
         self.timeout = config.request_timeout_seconds
         self.api_token: str | None = None
         self._lock = RLock()
+        self._web = _WebSession(config) if config.web_entity_id is not None else None
 
     def _decode_json(self, response: Any, operation: str) -> Any:
         try:
@@ -314,6 +545,9 @@ class OkdeskClient:
 
     def authenticate(self) -> None:
         with self._lock:
+            if self._web is not None:
+                self._web.authenticate()
+                return
             payload = json.dumps(
                 {"login": self.login, "password": self.password}
             ).encode("utf-8")
@@ -350,7 +584,10 @@ class OkdeskClient:
 
     def ensure_authenticated(self) -> None:
         with self._lock:
-            if self.api_token is None:
+            if self._web is not None:
+                if not self._web.authenticated:
+                    self.authenticate()
+            elif self.api_token is None:
                 self.authenticate()
 
     def _get_json(
@@ -362,6 +599,8 @@ class OkdeskClient:
         allow_reauthentication: bool = True,
     ) -> Any:
         with self._lock:
+            if self._web is not None:
+                raise ClientError("REST requests are disabled in web mode.")
             self.ensure_authenticated()
             safe_params = dict(params)
             safe_params["api_token"] = self.api_token
@@ -413,6 +652,9 @@ class OkdeskClient:
         return result
 
     def latest_issue_id(self) -> int | None:
+        if self._web is not None:
+            with self._lock:
+                return self._web.latest_issue_id()
         body = self._get_json(
             "/api/v1/issues/list",
             {
@@ -430,6 +672,9 @@ class OkdeskClient:
         return self._item_id(body[0], "issue list")
 
     def comment_ids(self, issue_id: int) -> tuple[int, ...]:
+        if self._web is not None:
+            with self._lock:
+                return self._web.comment_ids(issue_id)
         body = self._get_json(
             f"/api/v1/issues/{issue_id}/comments", {}, f"comments for issue #{issue_id}"
         )
@@ -457,6 +702,9 @@ def fetch_snapshot(
     errors: list[ClientError] = []
     try:
         latest_issue_id = client.latest_issue_id()
+    except AuthenticationError:
+        # Do not replay a failed login for every tracked issue.
+        raise
     except ClientError as error:
         latest_issue_id = None
         errors.append(error)
@@ -465,6 +713,9 @@ def fetch_snapshot(
     for issue_id in tracked_issue_ids:
         try:
             comment_ids[issue_id] = client.comment_ids(issue_id)
+        except AuthenticationError as error:
+            errors.append(error)
+            break
         except ClientError as error:
             errors.append(error)
 
@@ -573,8 +824,8 @@ class ClientState:
             self._state = state
 
 
-def _last_status(client: OkdeskClient, config: ClientConfig, state: ClientState) -> None:
-    snapshot = client.snapshot(config.tracked_issue_ids)
+def _last_status(client: OkdeskClient, config: ClientConfig, state: ClientState) -> bool:
+    snapshot, errors = fetch_snapshot(client, config.tracked_issue_ids)
     saved = state.get()
     print(
         f"Okdesk latest issue: "
@@ -583,6 +834,9 @@ def _last_status(client: OkdeskClient, config: ClientConfig, state: ClientState)
         f"#{saved.latest_issue_id if saved.latest_issue_id is not None else 'none'}"
     )
     for issue_id in config.tracked_issue_ids:
+        if issue_id not in snapshot.comment_ids:
+            print(f"Issue #{issue_id} comments unavailable.")
+            continue
         remote_id = max(snapshot.comment_ids[issue_id], default=0)
         saved_id = saved.comment_ids.get(issue_id)
         print(
@@ -590,6 +844,9 @@ def _last_status(client: OkdeskClient, config: ClientConfig, state: ClientState)
             f"#{remote_id if remote_id else 'none'}; saved comment: "
             f"#{saved_id if saved_id else 'none'}"
         )
+    for error in errors:
+        log(f"Check failed: {error}", error=True)
+    return not errors
 
 
 def acknowledgement_loop(
@@ -618,10 +875,7 @@ def acknowledgement_loop(
             try:
                 _last_status(client, config, state)
             except ClientError as error:
-                if config.debug:
-                    log(f"Last-status request failed: {error}", error=True)
-                else:
-                    log("Last-status request failed.", error=True)
+                log(f"Last-status request failed: {error}", error=True)
         elif command:
             print('Unknown command. Use "awake", "test sound", or "last".')
 
@@ -638,6 +892,7 @@ def run(config: ClientConfig) -> None:
         daemon=True,
     )
     command_thread.start()
+    log("Okdesk mode: " + ("web" if config.web_entity_id else "REST"))
     tracked = ", ".join(f"#{value}" for value in config.tracked_issue_ids) or "none"
     log(f'Client started. Tracked issues: {tracked}. Commands: "awake", "test sound", "last".')
 
@@ -676,10 +931,11 @@ def run(config: ClientConfig) -> None:
                             f"#{latest if latest is not None else 'none'}."
                         )
                 elif request_errors:
-                    log(
-                        f"{len(request_errors)} Okdesk request(s) failed; will retry.",
-                        error=True,
-                    )
+                    log(f"Okdesk request failed: {request_errors[0]}", error=True)
+            except AuthenticationError as error:
+                log(f"Authentication failed: {error}", error=True)
+                shutdown.wait(max(60, config.poll_interval_seconds))
+                continue
             except ClientError as error:
                 if config.debug:
                     log(f"Request failed: {error}", error=True)
@@ -701,12 +957,21 @@ def parse_arguments() -> argparse.Namespace:
         default=Path("alarm_client.json"),
         help="path to JSON configuration file (default: alarm_client.json)",
     )
+    parser.add_argument(
+        "--check", action="store_true",
+        help="verify access and show current IDs without playing audio or changing state",
+    )
     return parser.parse_args()
 
 
 def main() -> int:
     try:
-        config = load_config(parse_arguments().config.resolve())
+        args = parse_arguments()
+        config = load_config(args.config.resolve())
+        if args.check:
+            state = ClientState(config.state_file, read_state(config.state_file))
+            print("Okdesk mode:", "web" if config.web_entity_id else "REST")
+            return 0 if _last_status(OkdeskClient(config), config, state) else 1
         run(config)
     except ClientError as error:
         log(f"Fatal error: {error}", error=True)
